@@ -262,4 +262,6 @@ def apply_two_link_morphology_cpu(
     if target_xz is not None:
         model.site_pos[ids.target_site_id] = [float(target_xz[0]), 0.0, float(target_xz[1])]
 
+    # Recompute derived MuJoCo constants (subtreemass, invweight0, etc.) for CPU mj_step safety.
+    mujoco.mj_setConst(model, mujoco.MjData(model))
     return model

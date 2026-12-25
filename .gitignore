@@ -17,6 +17,7 @@ tb_logs/
 wandb/
 .agents/
 skills-lock.json
+repo_dump.md
 
 # OS
 .DS_Store

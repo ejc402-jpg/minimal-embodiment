@@ -166,6 +166,12 @@ def main() -> None:
     parser.add_argument("--inner-lr", type=float, default=1e-2)
     parser.add_argument("--population-size", type=int, default=8)
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--warm-start",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Carry adapted inner theta across outer bilevel steps (use --no-warm-start for fair CMA-ES comparison).",
+    )
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"))
     parser.add_argument("--media-format", choices=["auto", "mp4", "gif"], default="auto")
     parser.add_argument("--no-render", action="store_true")
@@ -238,7 +244,7 @@ def main() -> None:
             inner_steps=args.inner_steps,
             inner_lr=args.inner_lr,
             max_grad_norm=1.0,
-            warm_start=True,
+            warm_start=args.warm_start,
         )
 
         for step in range(args.outer_steps):
@@ -267,7 +273,7 @@ def main() -> None:
                 snapshots.append((step, phi_np.copy(), theta, loss_val))
 
     else:  # cma_es
-        init_phi = np.asarray(bounds.decode(z), dtype=np.float32)
+        raw_snapshots: list[tuple[int, Any, Any, float]] = []
         best_z, best_theta, rows = run_cma_es_baseline(
             loss_fn=loss_fn,
             theta_init=theta,
@@ -279,19 +285,15 @@ def main() -> None:
             population_size=args.population_size,
             batch_size=args.batch_size,
             seed=args.seed,
+            snapshot_steps=snapshot_steps,
+            snapshots_out=raw_snapshots,
         )
         z = best_z
         theta = best_theta
-        final_phi = np.asarray(bounds.decode(best_z), dtype=np.float32)
-        snapshots.append((0, init_phi, theta, rows[0]["loss"]))
-        for step in sorted(snapshot_steps):
-            if step == 0 or step == args.outer_steps - 1:
-                continue
-            r = rows[step]
+        for step_idx, gen_phi, gen_theta, gen_loss in raw_snapshots:
             snapshots.append(
-                (step, np.array([r["l1"], r["l2"], r["r1"], r["r2"]], dtype=np.float32), theta, r["loss"])
+                (step_idx, np.asarray(gen_phi, dtype=np.float32), gen_theta, gen_loss)
             )
-        snapshots.append((args.outer_steps - 1, final_phi, best_theta, rows[-1]["best_loss"]))
 
     stem = args.output_dir / f"{args.env}_{args.algo}_seed{args.seed}"
     csv_path = stem.with_suffix(".csv")

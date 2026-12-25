@@ -1,35 +1,37 @@
-# AGENTS.md — Minimal Embodiment Co-Design Repository
+# AGENTS.md — Minimal Embodiment Repository
 
-This file guides coding agents and human contributors working on the **Minimal Embodiment** differentiable morphology + control co-design research codebase.
+This file guides coding agents and human contributors working on the **Minimal Embodiment** repository (Generalized Hypergradient Estimation for Stackelberg Policy Optimization + differentiable MJX co-design testbed).
 
 ## Environment & Tooling
 - **Python & Dependency Management**: Always use `uv` (`uv sync`, `uv run ...`, `uv add ...`). Never use global `pip`, `npm`, or `yarn`.
 - **Target Python**: 3.12+ (see `.python-version`).
-- **Core Stack**: `jax`, `mujoco` / `mujoco-mjx` (`impl="jax"` for differentiable CPU/GPU rollouts), `flax` (`flax.linen`), `optax`, `evosax` (`evosax.algorithms.CMA_ES`), `mediapy`, `matplotlib`, `pytest`, `ruff`.
-- **Linting & Tests**:
+- **Core Stack**: `jax`, `mujoco` / `mujoco-mjx` (`impl="jax"`), `flax` (`flax.linen`), `optax`, `evosax` (`evosax.algorithms.CMA_ES`), `mediapy`, `matplotlib`, `pytest`, `ruff`.
+- **Verification Commands**:
   - `uv run ruff check .`
   - `uv run pytest`
-  - `uv run python scripts/verify_grads.py` (Week 1 gradient gate)
+  - `uv run python scripts/verify_grads.py` (MJX `two_link` autodiff gate)
+  - `uv run python scripts/run_ghe_validation.py --env both --trials 128` (Track 1 Sec. 5.1 validation)
 
 ## Repository Layout
-- `docs/SPEC.md` — Technical specification, mathematical formulation, MJX autodiff caveats, and multi-week roadmap.
-- `src/minimal_embodiment/envs/morphology.py` — Bounded morphology parameterization (`Bounds`), analytic rigid-body inertia helpers, MJCF definitions (`TWO_LINK_XML`), and pure functional MJX model updates (`apply_two_link_morphology`).
-- `src/minimal_embodiment/algos/policies.py` — Neural policies (`MLPPolicy`, `MorphConditionedPolicy`, `HypernetPolicy`).
-- `src/minimal_embodiment/algos/optimizers.py` — Differentiable rollouts (`make_rollout_loss`), Approach A (`make_joint_step`), Approach C (`make_unrolled_bilevel_step`), and derivative-free CMA-ES baseline (`run_cma_es_baseline`).
-- `scripts/verify_grads.py` — Analytical `jax.grad` vs. central finite-difference verification gate for direct morphology gradients and unrolled bilevel hypergradients.
-- `scripts/run_experiment.py` — Unified CLI for running co-design experiments, logging CSV metrics, and rendering morphology-evolution media to `outputs/`.
-- `tests/` — Unit tests covering morphology transforms, inertial consistency, and finite-gradient checks.
+- `docs/SPEC.md` — Mathematical formulation for GHE (Prop. 2, Alg. 1, Sec. 5.1) and the preserved `two_link` MJX testbed.
+- `src/minimal_embodiment/ghe/finite_mdp.py` — Exact-enumeration 2-phase finite leader–follower MDP (`float64`).
+- `src/minimal_embodiment/ghe/lqr.py` — Exact Gauss–Hermite stochastic Gaussian leader–follower LQR (`float64`).
+- `src/minimal_embodiment/ghe/estimators.py` — Proposition 2 score estimators, matrix-free CG with negative-curvature detection, Algorithm 1 GHE, 2-fold cross-fitting, empirical $\hat{\rho}$, plug-in baseline, and Theorems 3/5/8 diagnostics.
+- `src/minimal_embodiment/envs/morphology.py` — Bounded morphology parameterization (`Bounds`), analytic cylinder inertia, `TWO_LINK_XML`, and functional MJX/CPU model updates.
+- `src/minimal_embodiment/algos/policies.py` — `MLPPolicy`, `MorphConditionedPolicy`, `HypernetPolicy`.
+- `src/minimal_embodiment/algos/optimizers.py` — Differentiable MJX rollouts, Joint (A), Unrolled Bilevel (C), and CMA-ES baseline.
+- `scripts/run_ghe_validation.py` — Paper Section 5.1 Monte Carlo validation sweeps (a)–(d) and summary plots.
+- `scripts/verify_grads.py` — `float64` analytical vs. finite-difference MJX gradient gate.
+- `scripts/run_experiment.py` — CLI for `two_link` co-design experiments (supports `--warm-start / --no-warm-start`).
+- `tests/test_ghe.py` & `tests/test_morphology.py` — Unit tests for both Track 1 GHE and MJX `two_link`.
 
 ## Critical Engineering Invariants
-1. **MJX Autodiff Cleanliness**:
-   - Always compile differentiable MJX models with `impl="jax"` (`mjx.put_model(mj_model, impl="jax")`).
-   - For reverse-mode `jax.grad` through `mjx.step`, contact-free XML models must set `solver="Newton" iterations="1" timestep="0.01"` (avoiding `lax.while_loop` inside iterative constraint solvers, which breaks reverse-mode AD in JAX).
-2. **Physical Consistency on Morphology Updates**:
-   - Never mutate only `geom_size` or `body_pos`. Every differentiable morphology update via `mjx_model.replace(...)` must recompute `body_pos`, `body_ipos`, `body_mass`, `body_inertia`, `geom_pos`, `geom_size`, and `site_pos` consistently from the same morphology vector $\phi$.
-3. **Unconstrained Optimization Space**:
-   - Optimize unconstrained logits $z \in \mathbb{R}^d$ and map to physically admissible $\phi = \text{low} + (\text{high} - \text{low}) \cdot \sigma(z)$ via `Bounds`.
-4. **Functional Purity & JAX Compatibility**:
-   - Rollout and update functions must remain pure JAX functions compatible with `jax.jit`, `jax.vmap`, `jax.grad`, and `jax.lax.scan`.
-   - When unrolling inner SGD steps in bilevel optimization, apply gradient clipping (`optax.clip_by_global_norm` or norm-based clipping) to prevent exploding hypergradients.
-5. **Artifacts & Outputs**:
-   - Do not commit generated artifacts in `outputs/`, `*.mp4`, or `*.gif` (gitignored).
+1. **GHE Pilot/Eval Independence**:
+   - Never use evaluation batch $\mathcal{D}_1$ when computing pilot curvature, scalar pilot rescaling $\gamma$, or pilot solves $(u, W)$.
+   - Always use `float64` (`jax.config.update("jax_enable_x64", True)`) for exact ground-truth benchmarks and finite-difference verification.
+   - Do not invert the evaluation return Hessian $\hat{A}$; only apply it as a matrix-free vector product $\hat{A} u$ in the residual $r = \hat{b} - \hat{A} u$.
+2. **MJX Autodiff & Physical Consistency**:
+   - Compile differentiable MJX models with `impl="jax"` and `solver="Newton" iterations="1"` for contact-free reverse-mode AD.
+   - Recompute all 7 kinematic/inertial fields (`body_pos`, `body_ipos`, `body_mass`, `body_inertia`, `geom_pos`, `geom_size`, `site_pos`) together, and call `mujoco.mj_setConst` on CPU `MjModel` mutations.
+3. **Artifacts & Outputs**:
+   - Do not commit generated artifacts in `outputs/`, `*.mp4`, `*.gif`, or `repo_dump.md` (gitignored).

@@ -325,6 +325,8 @@ def run_cma_es_baseline(
     init_std: float = 0.5,
     batch_size: int = 16,
     seed: int = 0,
+    snapshot_steps: set[int] | None = None,
+    snapshots_out: list[tuple[int, Any, Any, float]] | None = None,
 ) -> tuple[jax.Array, Any, list[dict[str, float]]]:
     """Derivative-free morphology baseline using evosax.algorithms.CMA_ES."""
     unrolled_obj = make_unrolled_bilevel_objective(
@@ -398,6 +400,14 @@ def run_cma_es_baseline(
             best_loss = gen_best_loss
             best_z = gen_best_z
             best_theta = gen_best_theta
+
+        if (
+            snapshots_out is not None
+            and snapshot_steps is not None
+            and step in snapshot_steps
+        ):
+            gen_best_phi = bounds.decode(gen_best_z)
+            snapshots_out.append((step, gen_best_phi, gen_best_theta, gen_best_loss))
 
         phi_mean = bounds.decode(es_state.mean)
         history.append(

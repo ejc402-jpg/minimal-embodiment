@@ -10,6 +10,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+jax.config.update("jax_enable_x64", True)
+
 from minimal_embodiment.algos.optimizers import (
     TWO_LINK_ACTION_DIM,
     TWO_LINK_OBS_DIM,
@@ -85,8 +87,8 @@ def main() -> int:
     key = jax.random.key(args.seed)
     k_pol, k_in, k_out = jax.random.split(key, 3)
 
-    theta = policy.init(k_pol, jnp.zeros((TWO_LINK_OBS_DIM,), dtype=jnp.float32))
-    z = bounds.encode(DEFAULT_TWO_LINK_PHI)
+    theta = policy.init(k_pol, jnp.zeros((TWO_LINK_OBS_DIM,), dtype=jnp.float64))
+    z = bounds.encode(DEFAULT_TWO_LINK_PHI.astype(jnp.float64))
     in_targets, in_qpos = sample_two_link_batch(k_in, args.batch_size)
     out_targets, out_qpos = sample_two_link_batch(k_out, args.batch_size)
 
