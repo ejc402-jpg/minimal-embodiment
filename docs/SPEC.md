@@ -54,6 +54,17 @@ The planar two-link reaching arm (`src/minimal_embodiment/envs/morphology.py`, `
 
 ---
 
-## 4. Roadmap
-- **Track 1 (Implemented):** Exact-ground-truth `finite_mdp` and `lqr` benchmarks, Proposition 2 score estimators, matrix-free Algorithm 1 GHE, cross-fitting, empirical $\hat{\rho}$ prototype, and Section 5.1 validation suite.
-- **Track 2 (Next):** Residual-corrected Stackelberg PPO (GAE + unbiased score-function / Loaded-DiCE Hessian-vector products) prototyped on `two_link`, then evaluated on published Stackelberg PPO co-design benchmarks under matched total trajectory budgets and fresh-controller retraining.
+## 4. Track 2A — Residual-Corrected Stackelberg PPO (`src/minimal_embodiment/stackelberg/`)
+
+- **Discounted Loaded DiCE HVP (`stackelberg/dice.py`):** Computes matrix-free $\hat{A} u = -\nabla_{\theta\theta}^2 L_{\text{LDiCE}}(\theta) u$ using the outer $\gamma^t$ discount weight:
+  $$L_{\text{LDiCE}}(\theta) = \frac{1}{n} \sum_{i=1}^n \sum_{t=0}^{H-1} \gamma^t \Big[\bot(w_{i,t}) - \bot(w_{i,t} - \ell_{i,t})\Big] (G^F_{i,t} - V^F(s_{i,t})),$$
+  verified at $\lambda_H = 1.0, \gamma = 0.95$ against exact Proposition 2 trajectory HVP and exact finite-difference discounted Hessian on `StochasticDesignLQR`.
+- **Separated & Frozen Critics (`stackelberg/policies.py`, `stackelberg/trainer.py`):** `DualCritic` maintains completely separate `V^F` and `V^L` trunks fitted only on prior follower PPO rollouts and strictly frozen during the leader split-batch GHE step (Alg. 1 Step 2).
+- **Strict Budget Parity (`N = m + n`):** `scripts/run_stackelberg_two_link.py` compares `stackelberg_ppo` (unsplit $N$), single-split `ghe_rho0` / `ghe_rho1` / `ghe_mid`, 2-fold cross-fitted `ghe_cf`, and out-of-fold empirical `ghe_emp` with Stage 4 diagnostics ($\|r\|/\|\hat{b}\|$, guardrail rate, $\|\hat{B}u\|/\|\hat{a}\|$, $\|\rho \tilde{B} w\|/\|\hat{B} u\|$) and fresh-controller PPO retraining on discovered $\phi^*$.
+
+---
+
+## 5. Roadmap
+- **Track 1 (Implemented):** Exact-ground-truth `finite_mdp` and `lqr` benchmarks, Proposition 2 score estimators, matrix-free Algorithm 1 GHE, cross-fitting, empirical $\hat{\rho}$, Theorem 10 CI coverage, and high-$N$ LQR curvature scaling.
+- **Track 2A (Implemented):** Residual-corrected Stackelberg PPO prototype on `two_link` with discounted Loaded DiCE HVP, separated frozen critics, strict budget parity, Stage 4 diagnostics, and fresh-controller retraining.
+- **Track 2B (Next):** Wrapper/integration with the published `YanningDai/StackelbergPPO` (ICLR 2026) locomotion benchmarks under matched total trajectory budgets and fresh-controller retraining.

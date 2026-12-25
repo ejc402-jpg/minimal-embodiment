@@ -30,7 +30,15 @@ Run all four controlled Monte Carlo validation sweeps (damping/conditioning, pil
 uv run python scripts/run_ghe_validation.py --env both --trials 128 --seed 0
 ```
 
-CSV summaries and 2×2 validation plots are written to `outputs/ghe_validation_<env>.png`.
+CSV summaries and 2×3 validation plots (Sweeps a–e + high-$N$ LQR curvature scaling) are written to `outputs/ghe_validation_<env>.png`.
+
+## Track 2A: Residual-Corrected Stackelberg PPO (`two_link`)
+
+`src/minimal_embodiment/stackelberg/` implements stochastic leader–follower Stackelberg PPO on `two_link` with misaligned returns ($R_L \neq R_F$), separated frozen critics `(V^F, V^L)`, discounted Loaded DiCE matrix-free HVP (outer $\gamma^t$ weight, $\lambda_H = 1.0$), strict total-trajectory budget parity $N = m + n$, Stage 4 diagnostics, and fresh-controller PPO retraining:
+
+```bash
+uv run python scripts/run_stackelberg_two_link.py --outer-steps 10 --leader-batch-size 64 --damping-delta 15.0 --seed 0
+```
 
 ## Differentiable MJX Testbed (`two_link`)
 
@@ -54,11 +62,13 @@ uv run python scripts/run_experiment.py --env two_link --algo cma_es --outer-ste
 - `docs/SPEC.md` — Mathematical specification for GHE (Track 1) and the `two_link` MJX testbed.
 - `src/minimal_embodiment/ghe/finite_mdp.py` — Exact-enumeration 2-phase discrete leader–follower MDP.
 - `src/minimal_embodiment/ghe/lqr.py` — Exact Gauss–Hermite stochastic Gaussian LQR with design parameters.
-- `src/minimal_embodiment/ghe/estimators.py` — Proposition 2 score estimators, matrix-free Algorithm 1 GHE, cross-fitting, empirical $\hat{\rho}$, plug-in baseline, and exact Theorem 3/5/8 helpers.
+- `src/minimal_embodiment/ghe/estimators.py` — Proposition 2 score estimators, matrix-free Algorithm 1 GHE, cross-fitting, empirical $\hat{\rho}$, plug-in baseline, and exact Theorem 3/5/8/10 helpers.
+- `src/minimal_embodiment/stackelberg/` — Track 2A Residual-Corrected Stackelberg PPO (`dice.py`, `policies.py`, `rollout.py`, `trainer.py`).
 - `src/minimal_embodiment/envs/morphology.py` — `Bounds`, analytic `cylinder_mass_and_inertia`, `TWO_LINK_XML`, and differentiable MJX/CPU model transforms.
 - `src/minimal_embodiment/algos/policies.py` — `MLPPolicy`, `MorphConditionedPolicy`, and `HypernetPolicy`.
 - `src/minimal_embodiment/algos/optimizers.py` — Differentiable MJX rollouts, Joint, Unrolled Bilevel, and CMA-ES.
-- `scripts/run_ghe_validation.py` — Section 5.1 Monte Carlo validation sweeps and plots.
+- `scripts/run_ghe_validation.py` — Section 5.1 Monte Carlo validation sweeps (a)–(f) and plots.
+- `scripts/run_stackelberg_two_link.py` — Track 2A Stackelberg PPO comparison and fresh-controller retraining on `two_link`.
 - `scripts/verify_grads.py` — `float64` MJX analytical vs. finite-difference gradient gate.
 - `scripts/run_experiment.py` — Unified `two_link` experiment CLI and morphology-evolution renderer.
-- `tests/test_ghe.py` & `tests/test_morphology.py` — Automated unit tests (run via `.github/workflows/ci.yml`).
+- `tests/test_ghe.py`, `tests/test_stackelberg.py`, & `tests/test_morphology.py` — Automated unit tests (run via `.github/workflows/ci.yml`).
