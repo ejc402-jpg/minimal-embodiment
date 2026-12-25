@@ -515,6 +515,72 @@ def theoretical_conditional_bias(
     return (1.0 - rho) * (truth.B @ e_u) - rho * (e_w @ (truth.A @ e_u))
 
 
+def ghe_eval_influence_vectors(
+    pilot: TrajectoryScores,
+    eval_batch: TrajectoryScores,
+    rho: float | jax.Array = 1.0,
+    delta: float = 0.1,
+    pilot_mode: CurvatureMode = "hessian",
+    eval_mode: CurvatureMode = "hessian",
+    rescale_pilot: bool = False,
+    baseline_l: float | jax.Array = 0.0,
+    baseline_f: float | jax.Array = 0.0,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Return per-trajectory evaluation influence vectors Z_i whose mean equals g_hat_rho.
+
+    For fixed pilot (u, W), each eval trajectory i contributes:
+      Z_i = (a_i + B_i u) + rho * W (b_i - A_i u)
+    so mean(Z) == g_hat_rho and sample covariance Cov(Z) / n gives the Theorem 10
+    asymptotic normal covariance estimate for confidence intervals.
+    Returns (g_hat, sample_cov_of_mean, cg_indefinite).
+    """
+    dtype = pilot.r_l.dtype
+    pilot_stats = compute_batch_stats(pilot, baseline_l=baseline_l, baseline_f=baseline_f)
+    gamma = _compute_pilot_scale(
+        pilot=pilot,
+        pilot_stats=pilot_stats,
+        pilot_mode=pilot_mode,
+        delta=delta,
+        rescale_pilot=rescale_pilot,
+        baseline_f=baseline_f,
+    )
+
+    def pilot_op(v: jax.Array) -> jax.Array:
+        return gamma * matrix_free_mvp(pilot, v, mode=pilot_mode, baseline_f=baseline_f) + delta * v
+
+    u, indef_u = cg_solve(pilot_op, pilot_stats.b_hat)
+
+    # Solve W^T = (gamma A_tilde + delta I)^{-1} B_tilde^T column-by-column via CG
+    def solve_col(col: jax.Array) -> tuple[jax.Array, jax.Array]:
+        return cg_solve(pilot_op, col)
+
+    w_t, indef_cols = jax.vmap(solve_col, in_axes=1, out_axes=(1, 0))(pilot_stats.B_hat.T)
+    w_mat = w_t.T  # (p, d)
+    indef = indef_u | jnp.any(indef_cols)
+
+    r_l = eval_batch.r_l - baseline_l
+    r_f = eval_batch.r_f - baseline_f
+    sf_u = jnp.einsum("nd,d->n", eval_batch.s_f, u)
+    x0 = (r_l + r_f * sf_u)[:, None] * eval_batch.s_l  # (n, p)
+
+    b_i = r_l[:, None] * eval_batch.s_f
+    if eval_mode == "fisher":
+        au_i = sf_u[:, None] * eval_batch.s_f
+    else:
+        kf_u = jnp.einsum("nij,j->ni", eval_batch.k_f, u)
+        au_i = -r_f[:, None] * (sf_u[:, None] * eval_batch.s_f + kf_u)
+    x1 = jnp.einsum("pd,nd->np", w_mat, b_i - au_i)
+
+    rho_arr = jnp.asarray(rho, dtype=dtype)
+    z_vec = x0 + rho_arr * x1  # (n, p)
+    g_hat = jnp.mean(z_vec, axis=0)
+    dz = z_vec - g_hat[None, :]
+    n = eval_batch.r_l.shape[0]
+    cov_z = (dz.T @ dz) / max(n - 1, 1)
+    cov_mean = cov_z / n
+    return g_hat, cov_mean, indef
+
+
 def oracle_rho_and_mse(
     truth: GroundTruth,
     pilot: TrajectoryScores,
@@ -524,6 +590,8 @@ def oracle_rho_and_mse(
     pilot_mode: CurvatureMode = "hessian",
     eval_mode: CurvatureMode = "hessian",
     rescale_pilot: bool = False,
+    baseline_l: float | jax.Array = 0.0,
+    baseline_f: float | jax.Array = 0.0,
 ) -> tuple[float, float, float]:
     """Compute Theorem 8 closed-form oracle weight rho* in [0, 1] for a given pilot.
 
@@ -531,13 +599,14 @@ def oracle_rho_and_mse(
     of per-trajectory (X_0, X_1) accurately, combined with exact Theorem 3 bias
     from `truth`. Returns (rho_star, mse_at_rho_star, mse_at_rho_zero).
     """
-    pilot_stats = compute_batch_stats(pilot)
+    pilot_stats = compute_batch_stats(pilot, baseline_l=baseline_l, baseline_f=baseline_f)
     gamma = _compute_pilot_scale(
         pilot=pilot,
         pilot_stats=pilot_stats,
         pilot_mode=pilot_mode,
         delta=delta,
         rescale_pilot=rescale_pilot,
+        baseline_f=baseline_f,
     )
     a_pilot = gamma * (pilot_stats.A_hat if pilot_mode == "hessian" else pilot_stats.F_hat)
     d = a_pilot.shape[0]
@@ -552,14 +621,16 @@ def oracle_rho_and_mse(
     beta_1 = W @ (truth.b - a_eval_pop @ u)
 
     # Population per-trajectory covariances v00, v01, v11 estimated on large_eval_sample
+    r_l = large_eval_sample.r_l - baseline_l
+    r_f = large_eval_sample.r_f - baseline_f
     sf_u = jnp.einsum("nd,d->n", large_eval_sample.s_f, u)
-    x0 = (large_eval_sample.r_l + large_eval_sample.r_f * sf_u)[:, None] * large_eval_sample.s_l
-    b_i = large_eval_sample.r_l[:, None] * large_eval_sample.s_f
+    x0 = (r_l + r_f * sf_u)[:, None] * large_eval_sample.s_l
+    b_i = r_l[:, None] * large_eval_sample.s_f
     if eval_mode == "fisher":
         au_i = sf_u[:, None] * large_eval_sample.s_f
     else:
         kf_u = jnp.einsum("nij,j->ni", large_eval_sample.k_f, u)
-        au_i = -large_eval_sample.r_f[:, None] * (sf_u[:, None] * large_eval_sample.s_f + kf_u)
+        au_i = -r_f[:, None] * (sf_u[:, None] * large_eval_sample.s_f + kf_u)
     x1 = jnp.einsum("pd,nd->np", W, b_i - au_i)
 
     dx0 = x0 - jnp.mean(x0, axis=0, keepdims=True)

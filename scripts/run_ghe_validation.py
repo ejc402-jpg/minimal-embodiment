@@ -13,12 +13,18 @@ Sweeps implemented:
       out-of-fold cross-fitted empirical rho_hat prototype (Deliverable 2)
   (d) Curvature ablation: (Fisher, Fisher) vs. (Fisher, Return-Hessian) vs.
       (Hessian, Return-Hessian) (Section 3.8 & Theorem 11)
+  (e) Asymptotic normality & 95% CI coverage as n grows (Theorem 10):
+      shrinking delta vs. fixed delta vs. Fisher-only pilot
+  (f) Higher-N LQR curvature scaling slice (N in [1600, 6400, 25600]):
+      (Fisher unscaled, Hessian eval) vs. (Fisher rescaled, Hessian eval) vs.
+      (Hessian pilot, Hessian eval)
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -41,9 +47,18 @@ from minimal_embodiment.ghe import (
     cross_fitted_empirical_rho_ghe,
     cross_fitted_ghe,
     ghe_estimate,
+    ghe_eval_influence_vectors,
     oracle_rho_and_mse,
     plugin_estimate,
 )
+
+# 95% chi-squared critical values for p = 1..4 (used for multivariate Wald coverage)
+_CHI2_95: dict[int, float] = {
+    1: 3.8414588,
+    2: 5.9914645,
+    3: 7.8147279,
+    4: 9.4877290,
+}
 
 
 def _build_env(
@@ -64,6 +79,18 @@ def _build_env(
         j_l, j_f = env.exact_objectives(phi, truth.theta)
         return env, phi, truth, float(j_l), float(j_f)
     raise ValueError(f"Unsupported env_name: {env_name}")
+
+
+def _run_chunked_vmap(
+    trial_fn: Callable[[jax.Array], Any],
+    keys: jax.Array,
+    chunk_size: int = 32,
+) -> Any:
+    """Execute jax.jit(jax.vmap(trial_fn)) in chunks to bound peak memory at large N."""
+    compiled = jax.jit(jax.vmap(trial_fn))
+    n_keys = int(keys.shape[0])
+    chunks = [compiled(keys[i : i + chunk_size]) for i in range(0, n_keys, chunk_size)]
+    return jax.tree_util.tree_map(lambda *xs: jnp.concatenate(xs, axis=0), *chunks)
 
 
 def _summarize_estimates(estimates: np.ndarray, truth_g: np.ndarray) -> dict[str, float]:
@@ -141,7 +168,7 @@ def sweep_damping_and_conditioning(
                 )
                 return r0.g_hat, r1.g_hat, rcf.g_hat
 
-            g0, g1, gcf = jax.jit(jax.vmap(one_trial))(keys)
+            g0, g1, gcf = _run_chunked_vmap(one_trial, keys)
             for label, arr in (("ghe_rho0", g0), ("ghe_rho1", g1), ("ghe_cf_rho1", gcf)):
                 stats = _summarize_estimates(np.asarray(arr), truth_g)
                 rows.append(
@@ -171,16 +198,15 @@ def sweep_split_and_shrinking_delta(
     n_total = 1600
     pilot_fracs = [0.05, 0.10, 0.20, 0.35, 0.50, 0.70]
     fixed_delta = 0.40
-    shrink_coeff = 3.0  # delta = shrink_coeff / sqrt(m)
+    shrink_coeff = 3.0
 
-    # Undamped full-sample plug-in baseline (Remark 2) at N = n_total
     base_keys = jax.random.split(jax.random.key(seed * 2000 + 99), trials)
 
     def plugin_trial(k: jax.Array) -> jax.Array:
         batch = env.sample_trajectories(k, phi, truth.theta, n_total)
         return plugin_estimate(batch, delta=0.0, curvature_mode="hessian", baseline_l=base_l, baseline_f=base_f)
 
-    plug_arr = np.asarray(jax.jit(jax.vmap(plugin_trial))(base_keys))
+    plug_arr = np.asarray(_run_chunked_vmap(plugin_trial, base_keys))
     plug_stats = _summarize_estimates(plug_arr, truth_g)
     rows.append(
         {
@@ -201,7 +227,11 @@ def sweep_split_and_shrinking_delta(
         shrink_delta = shrink_coeff / np.sqrt(m_pilot)
         keys = jax.random.split(jax.random.key(seed * 2000 + f_idx), trials)
 
-        def split_trial(k: jax.Array, m_p: int = m_pilot, d_sh: float = shrink_delta) -> tuple[jax.Array, jax.Array, jax.Array]:
+        def split_trial(
+            k: jax.Array,
+            m_p: int = m_pilot,
+            d_sh: float = shrink_delta,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
             batch = env.sample_trajectories(k, phi, truth.theta, n_total)
             p_b = batch.slice(0, m_p)
             e_b = batch.slice(m_p, n_total)
@@ -219,7 +249,7 @@ def sweep_split_and_shrinking_delta(
             ).g_hat
             return g_fixed, g_shrink, g_rho0
 
-        gf, gs, g0 = jax.jit(jax.vmap(split_trial))(keys)
+        gf, gs, g0 = _run_chunked_vmap(split_trial, keys)
         for label, d_val, arr in (
             ("ghe_rho1_fixed_delta", fixed_delta, gf),
             ("ghe_rho1_shrinking_delta", shrink_delta, gs),
@@ -255,7 +285,6 @@ def sweep_rho_and_oracle(
     delta = 0.35
     rhos = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
 
-    # Reference oracle rho* averaged over 16 pilot draws with a large eval population sample
     large_eval = env.sample_trajectories(jax.random.key(seed * 3000 + 777), phi, truth.theta, 20_000)
     oracle_rhos: list[float] = []
     oracle_mses: list[float] = []
@@ -270,6 +299,8 @@ def sweep_rho_and_oracle(
             pilot_mode="fisher",
             eval_mode="hessian",
             rescale_pilot=True,
+            baseline_l=base_l,
+            baseline_f=base_f,
         )
         oracle_rhos.append(r_star)
         oracle_mses.append(mse_star)
@@ -291,11 +322,10 @@ def sweep_rho_and_oracle(
                 baseline_f=base_f,
             ).g_hat
 
-        est = np.asarray(jax.jit(jax.vmap(rho_trial))(keys))
+        est = np.asarray(_run_chunked_vmap(rho_trial, keys))
         stats = _summarize_estimates(est, truth_g)
         rows.append({"env": env_name, "rho": rho, "method": "fixed_rho", **stats})
 
-    # Out-of-fold empirical rho_hat prototype (total budget m_pilot + n_eval)
     def emp_trial(k: jax.Array) -> tuple[jax.Array, jax.Array]:
         batch = env.sample_trajectories(k, phi, truth.theta, m_pilot + n_eval)
         return cross_fitted_empirical_rho_ghe(
@@ -308,7 +338,7 @@ def sweep_rho_and_oracle(
             baseline_f=base_f,
         )
 
-    emp_g, emp_rhos = jax.jit(jax.vmap(emp_trial))(keys)
+    emp_g, emp_rhos = _run_chunked_vmap(emp_trial, keys)
     emp_stats = _summarize_estimates(np.asarray(emp_g), truth_g)
     mean_emp_rho = float(jnp.mean(emp_rhos))
     rows.append({"env": env_name, "rho": mean_emp_rho, "method": "cross_fitted_empirical_rho", **emp_stats})
@@ -365,7 +395,7 @@ def sweep_curvature_ablation(
             )
             return res.g_hat, res.cg_indefinite, res.guardrail_triggered
 
-        est, indef, guard = jax.jit(jax.vmap(curv_trial))(keys)
+        est, indef, guard = _run_chunked_vmap(curv_trial, keys)
         stats = _summarize_estimates(np.asarray(est), truth_g)
         rows.append(
             {
@@ -382,6 +412,168 @@ def sweep_curvature_ablation(
     return rows
 
 
+def sweep_asymptotic_normality(
+    env_name: str,
+    trials: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Sweep (e): Theorem 10 Asymptotic Normality & 95% CI coverage as n grows.
+
+    Compares shrinking damping delta ~ m^{-1/2} (vanishing pilot bias) against
+    fixed damping and Fisher-only pilot (non-vanishing pilot bias), plus rho=0.
+    Uses m = round(6 * n^0.65) so m >> sqrt(n) and sqrt(n) * delta^2 -> 0 at rho=1.
+    """
+    rows: list[dict[str, Any]] = []
+    cond_scale = 0.6 if env_name == "finite_mdp" else 1.0
+    env, phi, truth, base_l, base_f = _build_env(env_name, cond_scale=cond_scale, seed=seed)
+    truth_g = np.asarray(truth.g, dtype=np.float64)
+    p_dim = int(truth_g.shape[0])
+    chi2_crit = _CHI2_95[p_dim]
+
+    n_grid = [400, 1600, 6400, 25600] if env_name == "finite_mdp" else [800, 3200, 12800]
+    fixed_delta = 0.45 if env_name == "finite_mdp" else 1.5
+    shrink_coeff = 1.5 if env_name == "finite_mdp" else 2.5
+
+    for n_idx, n_eval in enumerate(n_grid):
+        m_pilot = round(6.0 * (n_eval**0.65))
+        shrink_delta = shrink_coeff / np.sqrt(m_pilot)
+        keys = jax.random.split(jax.random.key(seed * 5000 + n_idx), trials)
+        chunk = 16 if (m_pilot + n_eval) >= 12000 else 32
+
+        methods: list[tuple[str, float, float, str]] = [
+            ("hessian_shrinking_rho1", 1.0, shrink_delta, "hessian"),
+            ("hessian_shrinking_rho0", 0.0, shrink_delta, "hessian"),
+            ("hessian_fixed_delta_rho1", 1.0, fixed_delta, "hessian"),
+            ("fisher_pilot_rho1", 1.0, shrink_delta, "fisher"),
+        ]
+
+        for label, rho_val, d_val, p_mode in methods:
+            def norm_trial(
+                k: jax.Array,
+                m_p: int = m_pilot,
+                n_e: int = n_eval,
+                r_v: float = rho_val,
+                d_v: float = d_val,
+                pm: str = p_mode,
+            ) -> tuple[jax.Array, jax.Array, jax.Array]:
+                batch = env.sample_trajectories(k, phi, truth.theta, m_p + n_e)
+                return ghe_eval_influence_vectors(
+                    pilot=batch.slice(0, m_p),
+                    eval_batch=batch.slice(m_p, m_p + n_e),
+                    rho=r_v,
+                    delta=d_v,
+                    pilot_mode=pm,  # type: ignore[arg-type]
+                    eval_mode="hessian",
+                    rescale_pilot=False,
+                    baseline_l=base_l,
+                    baseline_f=base_f,
+                )
+
+            g_hats, cov_means, indefs = _run_chunked_vmap(norm_trial, keys, chunk_size=chunk)
+            g_np = np.asarray(g_hats, dtype=np.float64)
+            cov_np = np.asarray(cov_means, dtype=np.float64)
+            stats = _summarize_estimates(g_np, truth_g)
+
+            # Coordinatewise 95% CI coverage and standardized |z|-score
+            se = np.sqrt(np.maximum(np.diagonal(cov_np, axis1=1, axis2=2), 1e-18))
+            abs_z = np.abs(g_np - truth_g[None, :]) / se
+            coord_cov = float(np.mean(abs_z <= 1.95996398454))
+            mean_abs_z = float(np.mean(abs_z))
+
+            # Joint multivariate Wald 95% confidence-ellipse coverage
+            wald_covered = 0
+            for t in range(trials):
+                diff = g_np[t] - truth_g
+                cov_t = cov_np[t] + 1e-12 * np.eye(p_dim)
+                stat = float(diff @ np.linalg.solve(cov_t, diff))
+                if stat <= chi2_crit:
+                    wald_covered += 1
+            wald_cov = wald_covered / trials
+
+            rows.append(
+                {
+                    "env": env_name,
+                    "n_eval": n_eval,
+                    "m_pilot": m_pilot,
+                    "delta": d_val,
+                    "method": label,
+                    "coord_ci95_coverage": coord_cov,
+                    "wald_ci95_coverage": wald_cov,
+                    "mean_abs_z": mean_abs_z,
+                    "indefinite_rate": float(jnp.mean(indefs)),
+                    **stats,
+                }
+            )
+    return rows
+
+
+def sweep_high_n_lqr_curvature(
+    trials: int,
+    seed: int,
+) -> list[dict[str, Any]]:
+    """Higher-N LQR slice (N in [1600, 6400, 25600]): unscaled vs. rescaled Fisher vs. Hessian."""
+    rows: list[dict[str, Any]] = []
+    env, phi, truth, base_l, base_f = _build_env("lqr", cond_scale=0.35, seed=seed)
+    truth_g = np.asarray(truth.g, dtype=np.float64)
+
+    n_totals = [1600, 6400, 25600]
+    configs: list[tuple[str, str, str, bool]] = [
+        ("fisher_unscaled__hessian_eval", "fisher", "hessian", False),
+        ("fisher_rescaled__hessian_eval", "fisher", "hessian", True),
+        ("hessian_pilot__hessian_eval", "hessian", "hessian", False),
+    ]
+
+    for n_idx, n_total in enumerate(n_totals):
+        m_pilot = n_total // 4
+        n_eval = n_total - m_pilot
+        delta = 3.0 / np.sqrt(m_pilot)
+        keys = jax.random.split(jax.random.key(seed * 6000 + n_idx), trials)
+        chunk = 8 if n_total >= 25600 else (16 if n_total >= 6400 else 32)
+
+        for label, p_mode, e_mode, rescale in configs:
+            def high_n_trial(
+                k: jax.Array,
+                m_p: int = m_pilot,
+                n_t: int = n_total,
+                d_v: float = delta,
+                pm: str = p_mode,
+                em: str = e_mode,
+                rs: bool = rescale,
+            ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+                batch = env.sample_trajectories(k, phi, truth.theta, n_t)
+                res = ghe_estimate(
+                    batch.slice(0, m_p),
+                    batch.slice(m_p, n_t),
+                    rho=1.0,
+                    delta=d_v,
+                    pilot_mode=pm,  # type: ignore[arg-type]
+                    eval_mode=em,  # type: ignore[arg-type]
+                    rescale_pilot=rs,
+                    guardrail_ratio=5.0,
+                    baseline_l=base_l,
+                    baseline_f=base_f,
+                )
+                return res.g_hat, res.cg_indefinite, res.guardrail_triggered, res.pilot_scale
+
+            est, indef, guard, p_scales = _run_chunked_vmap(high_n_trial, keys, chunk_size=chunk)
+            stats = _summarize_estimates(np.asarray(est), truth_g)
+            rows.append(
+                {
+                    "env": "lqr",
+                    "n_total": n_total,
+                    "m_pilot": m_pilot,
+                    "n_eval": n_eval,
+                    "delta": delta,
+                    "config": label,
+                    "mean_pilot_scale": float(jnp.mean(p_scales)),
+                    "indefinite_rate": float(jnp.mean(indef)),
+                    "guardrail_rate": float(jnp.mean(guard)),
+                    **stats,
+                }
+            )
+    return rows
+
+
 def _plot_summary(
     env_name: str,
     rows_a: list[dict[str, Any]],
@@ -389,11 +581,13 @@ def _plot_summary(
     rows_c: list[dict[str, Any]],
     oracle_c: dict[str, float],
     rows_d: list[dict[str, Any]],
+    rows_e: list[dict[str, Any]],
+    rows_high_n: list[dict[str, Any]] | None,
     out_path: Path,
 ) -> None:
-    fig, axes = plt.subplots(2, 2, figsize=(12.5, 9.0), dpi=150)
+    fig, axes = plt.subplots(2, 3, figsize=(16.5, 9.0), dpi=150)
 
-    # Panel (a): Bias norm vs delta for well-conditioned vs ill-conditioned
+    # Panel (a): Bias norm vs delta
     ax = axes[0, 0]
     for cond_scale, ls in ((1.0, "-"), (0.2, "--")):
         for method, color, lbl in (
@@ -416,7 +610,7 @@ def _plot_summary(
     ax.set_xlabel("Damping delta")
     ax.set_ylabel("||E[g_hat] - g||_2")
     ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=7.5)
 
     # Panel (b): MSE vs pilot fraction m/N
     ax = axes[0, 1]
@@ -427,25 +621,19 @@ def _plot_summary(
     ):
         sub = [r for r in rows_b if r["method"] == method]
         sub.sort(key=lambda r: r["pilot_frac"])
-        ax.plot(
-            [r["pilot_frac"] for r in sub],
-            [r["mse"] for r in sub],
-            marker="o",
-            color=color,
-            label=lbl,
-        )
+        ax.plot([r["pilot_frac"] for r in sub], [r["mse"] for r in sub], marker="o", color=color, label=lbl)
     plug = [r for r in rows_b if r["method"] == "plugin_undamped"]
     if plug:
-        ax.axhline(plug[0]["mse"], color="#555555", linestyle=":", label="Undamped Plug-in (Remark 2)")
+        ax.axhline(plug[0]["mse"], color="#555555", linestyle=":", label="Undamped Plug-in (Rem. 2)")
     ax.set_yscale("log")
-    ax.set_title("(b) MSE vs. Pilot Fraction m/N (Fixed Total Budget)")
+    ax.set_title("(b) MSE vs. Pilot Fraction m/N (Fixed N)")
     ax.set_xlabel("Pilot fraction m / N")
     ax.set_ylabel("MSE")
     ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=7.5)
 
     # Panel (c): MSE vs rho + Oracle rho* + Empirical rho_hat
-    ax = axes[1, 0]
+    ax = axes[0, 2]
     fixed_c = [r for r in rows_c if r["method"] == "fixed_rho"]
     fixed_c.sort(key=lambda r: r["rho"])
     ax.plot([r["rho"] for r in fixed_c], [r["mse"] for r in fixed_c], marker="o", color="#2ca02c", label="Split GHE MSE(rho)")
@@ -458,14 +646,14 @@ def _plot_summary(
         zorder=5,
         label=f"Cross-fit emp rho={oracle_c['empirical_rho_mean']:.2f}",
     )
-    ax.set_title("(c) Bias-Variance Trade-off Across rho in [0, 1]")
+    ax.set_title("(c) Bias-Variance Trade-off Across rho")
     ax.set_xlabel("Residual weight rho")
     ax.set_ylabel("MSE")
     ax.grid(True, alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=7.5)
 
-    # Panel (d): Curvature ablation bar chart (Bias^2 + Variance = MSE)
-    ax = axes[1, 1]
+    # Panel (d): Curvature ablation bar chart
+    ax = axes[1, 0]
     labels = [r["config"].replace("__", "\n") for r in rows_d]
     x = np.arange(len(labels))
     bias_sq = [r["bias_sq"] for r in rows_d]
@@ -473,12 +661,87 @@ def _plot_summary(
     ax.bar(x, bias_sq, label="Bias^2", color="#1f77b4")
     ax.bar(x, var_vals, bottom=bias_sq, label="Variance", color="#ff7f0e", alpha=0.85)
     ax.set_xticks(x)
-    ax.set_xticklabels(labels, fontsize=8)
+    ax.set_xticklabels(labels, fontsize=7.5)
     ax.set_yscale("log")
-    ax.set_title("(d) Curvature Ablation (Sec. 3.8 / Theorem 11)")
+    ax.set_title("(d) Curvature Ablation (Sec. 3.8 / Thm. 11)")
     ax.set_ylabel("MSE = Bias^2 + Variance")
     ax.grid(True, axis="y", alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.legend(fontsize=7.5)
+
+    # Panel (e): Theorem 10 Asymptotic Normality & 95% CI coverage
+    ax = axes[1, 1]
+    for method, color, lbl in (
+        ("hessian_shrinking_rho1", "#2ca02c", "Hessian shrink delta (rho=1)"),
+        ("hessian_shrinking_rho0", "#1f77b4", "Hessian shrink delta (rho=0)"),
+        ("hessian_fixed_delta_rho1", "#ff7f0e", "Hessian fixed delta (rho=1)"),
+        ("fisher_pilot_rho1", "#d62728", "Fisher pilot (rho=1)"),
+    ):
+        sub = [r for r in rows_e if r["method"] == method]
+        sub.sort(key=lambda r: r["n_eval"])
+        ax.plot(
+            [r["n_eval"] for r in sub],
+            [100.0 * r["coord_ci95_coverage"] for r in sub],
+            marker="o",
+            color=color,
+            label=lbl,
+        )
+    ax.axhline(95.0, color="#222222", linestyle=":", label="Nominal 95%")
+    ax.set_xscale("log")
+    ax.set_ylim(0.0, 105.0)
+    ax.set_title("(e) 95% CI Coverage vs. n (Theorem 10)")
+    ax.set_xlabel("Eval sample size n")
+    ax.set_ylabel("95% CI Coverage (%)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=7.5)
+
+    # Panel (f): Higher-N LQR curvature slice (or Wald CI coverage on finite_mdp)
+    ax = axes[1, 2]
+    if rows_high_n:
+        for cfg_name, color, lbl in (
+            ("fisher_unscaled__hessian_eval", "#1f77b4", "Fisher unscaled + Hess eval"),
+            ("fisher_rescaled__hessian_eval", "#2ca02c", "Fisher rescaled + Hess eval"),
+            ("hessian_pilot__hessian_eval", "#d62728", "Hessian pilot + Hess eval"),
+        ):
+            sub = [r for r in rows_high_n if r["config"] == cfg_name]
+            sub.sort(key=lambda r: r["n_total"])
+            ax.plot(
+                [r["n_total"] for r in sub],
+                [r["mse"] for r in sub],
+                marker="o",
+                color=color,
+                label=lbl,
+            )
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set_title("(f) High-N LQR Scaling: Rescaled vs. Unscaled")
+        ax.set_xlabel("Total trajectories N = m + n")
+        ax.set_ylabel("MSE")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=7.5)
+    else:
+        for method, color, lbl in (
+            ("hessian_shrinking_rho1", "#2ca02c", "Hessian shrink delta (rho=1)"),
+            ("hessian_shrinking_rho0", "#1f77b4", "Hessian shrink delta (rho=0)"),
+            ("hessian_fixed_delta_rho1", "#ff7f0e", "Hessian fixed delta (rho=1)"),
+            ("fisher_pilot_rho1", "#d62728", "Fisher pilot (rho=1)"),
+        ):
+            sub = [r for r in rows_e if r["method"] == method]
+            sub.sort(key=lambda r: r["n_eval"])
+            ax.plot(
+                [r["n_eval"] for r in sub],
+                [100.0 * r["wald_ci95_coverage"] for r in sub],
+                marker="s",
+                color=color,
+                label=lbl,
+            )
+        ax.axhline(95.0, color="#222222", linestyle=":", label="Nominal 95%")
+        ax.set_xscale("log")
+        ax.set_ylim(0.0, 105.0)
+        ax.set_title("(f) Joint Wald 95% Ellipse Coverage (Thm. 10)")
+        ax.set_xlabel("Eval sample size n")
+        ax.set_ylabel("Wald 95% Coverage (%)")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=7.5)
 
     fig.suptitle(f"Track 1 GHE Controlled Validation — {env_name}", fontsize=13)
     fig.tight_layout()
@@ -492,13 +755,19 @@ def run_for_env(env_name: str, trials: int, seed: int, output_dir: Path) -> None
     rows_b = sweep_split_and_shrinking_delta(env_name, trials=trials, seed=seed)
     rows_c, oracle_c = sweep_rho_and_oracle(env_name, trials=trials, seed=seed)
     rows_d = sweep_curvature_ablation(env_name, trials=trials, seed=seed)
+    rows_e = sweep_asymptotic_normality(env_name, trials=trials, seed=seed)
+    rows_high_n = sweep_high_n_lqr_curvature(trials=trials, seed=seed) if env_name == "lqr" else None
 
     _write_csv(output_dir / f"ghe_{env_name}_sweep_a_damping.csv", rows_a)
     _write_csv(output_dir / f"ghe_{env_name}_sweep_b_split.csv", rows_b)
     _write_csv(output_dir / f"ghe_{env_name}_sweep_c_rho.csv", rows_c)
     _write_csv(output_dir / f"ghe_{env_name}_sweep_d_curvature.csv", rows_d)
+    _write_csv(output_dir / f"ghe_{env_name}_sweep_e_normality.csv", rows_e)
+    if rows_high_n is not None:
+        _write_csv(output_dir / "ghe_lqr_high_n_curvature.csv", rows_high_n)
+
     plot_path = output_dir / f"ghe_validation_{env_name}.png"
-    _plot_summary(env_name, rows_a, rows_b, rows_c, oracle_c, rows_d, plot_path)
+    _plot_summary(env_name, rows_a, rows_b, rows_c, oracle_c, rows_d, rows_e, rows_high_n, plot_path)
 
     print("\n--- (a) Damping delta & conditioning (selected delta=0.4) ---")
     for r in rows_a:
@@ -533,6 +802,24 @@ def run_for_env(env_name: str, trials: int, seed: int, output_dir: Path) -> None
             f"  {r['config']:<32} | bias={r['bias_norm']:.4f} var={r['variance']:.4f} "
             f"mse={r['mse']:.4f} cos={r['cosine']:.4f} indef={r['indefinite_rate']:.2%} guard={r['guardrail_rate']:.2%}"
         )
+
+    print("\n--- (e) Asymptotic Normality & 95% CI Coverage (Theorem 10) ---")
+    for r in rows_e:
+        print(
+            f"  n={r['n_eval']:<5} m={r['m_pilot']:<4} {r['method']:<24} | "
+            f"coord95={r['coord_ci95_coverage']:.1%} wald95={r['wald_ci95_coverage']:.1%} "
+            f"|z|={r['mean_abs_z']:.2f} bias={r['bias_norm']:.4f} indef={r['indefinite_rate']:.1%}"
+        )
+
+    if rows_high_n is not None:
+        print("\n--- (f) High-N LQR Curvature Scaling (N in [1600, 6400, 25600]) ---")
+        for r in rows_high_n:
+            print(
+                f"  N={r['n_total']:<5} m={r['m_pilot']:<4} {r['config']:<30} | "
+                f"bias={r['bias_norm']:.4f} var={r['variance']:.4f} mse={r['mse']:.4f} "
+                f"cos={r['cosine']:.4f} gamma={r['mean_pilot_scale']:.2f} "
+                f"indef={r['indefinite_rate']:.1%} guard={r['guardrail_rate']:.1%}"
+            )
 
     print(f"\nSaved summary figure -> {plot_path}")
 

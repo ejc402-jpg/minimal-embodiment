@@ -18,6 +18,7 @@ from minimal_embodiment.ghe import (
     cross_fitted_empirical_rho_ghe,
     cross_fitted_ghe,
     ghe_estimate,
+    ghe_eval_influence_vectors,
     oracle_rho_and_mse,
     plugin_estimate,
     spectral_filter_value,
@@ -226,3 +227,55 @@ def test_cross_fitting_plugin_and_oracle_rho_are_finite() -> None:
     assert 0.0 <= float(emp_rho) <= 1.0
     assert 0.0 <= rho_star <= 1.0
     assert mse_star <= mse_zero + 1e-12
+
+
+def test_constant_baseline_unbiased_and_reduces_lqr_variance() -> None:
+    """Verify E[(R_F - c)(S_F S_F^T + K_F)] == -A is unbiased while reducing LQR variance."""
+    lqr = StochasticDesignLQR(LQRConfig(horizon=3, cond_scale=1.0))
+    phi = jnp.array([0.15, -0.10], dtype=jnp.float64)
+    truth = lqr.ground_truth(phi)
+    j_l_exact, j_f_exact = lqr.exact_objectives(phi, truth.theta)
+
+    # 1. Exact unbiasedness of E[S_F S_F^T + K_F] = 0 -> baseline shift changes expectation by 0
+    big_batch = lqr.sample_trajectories(jax.random.key(301), phi, truth.theta, num_trajectories=80_000)
+    sf_outer = jnp.einsum("ni,nj->nij", big_batch.s_f, big_batch.s_f)
+    score_hess_identity = jnp.mean(sf_outer + big_batch.k_f, axis=0)
+    np.testing.assert_allclose(np.asarray(score_hess_identity), 0.0, atol=0.15)
+
+    # 2. Across Monte Carlo batches, constant mean-return baseline strictly reduces variance of A_hat
+    keys = jax.random.split(jax.random.key(302), 120)
+
+    def trial_pair(k: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        b = lqr.sample_trajectories(k, phi, truth.theta, num_trajectories=500)
+        st0 = compute_batch_stats(b, baseline_l=0.0, baseline_f=0.0)
+        stc = compute_batch_stats(b, baseline_l=float(j_l_exact), baseline_f=float(j_f_exact))
+        return st0.A_hat, stc.A_hat, st0.b_hat, stc.b_hat
+
+    a0, ac, b0, bc = jax.jit(jax.vmap(trial_pair))(keys)
+    var_a0 = float(jnp.mean(jnp.sum((a0 - jnp.mean(a0, axis=0)) ** 2, axis=(1, 2))))
+    var_ac = float(jnp.mean(jnp.sum((ac - jnp.mean(ac, axis=0)) ** 2, axis=(1, 2))))
+    var_b0 = float(jnp.mean(jnp.sum((b0 - jnp.mean(b0, axis=0)) ** 2, axis=1)))
+    var_bc = float(jnp.mean(jnp.sum((bc - jnp.mean(bc, axis=0)) ** 2, axis=1)))
+
+    # Mean with baseline still matches exact A and b
+    np.testing.assert_allclose(np.asarray(jnp.mean(ac, axis=0)), np.asarray(truth.A), atol=0.35)
+    np.testing.assert_allclose(np.asarray(jnp.mean(bc, axis=0)), np.asarray(truth.b), atol=0.15)
+    # Variance with constant mean-return baseline is strictly lower than uncentered baseline=0
+    assert var_ac < var_a0
+    assert var_bc < var_b0
+
+
+def test_influence_vectors_match_ghe_estimate_and_psd_cov() -> None:
+    mdp = FiniteTwoPhaseMDP(FiniteMDPConfig(seed=6))
+    phi = jnp.array([0.1, -0.2], dtype=jnp.float64)
+    truth = mdp.ground_truth(phi)
+    pilot = mdp.sample_trajectories(jax.random.key(401), phi, truth.theta, num_trajectories=600)
+    eval_b = mdp.sample_trajectories(jax.random.key(402), phi, truth.theta, num_trajectories=800)
+
+    res = ghe_estimate(pilot, eval_b, rho=1.0, delta=0.15, pilot_mode="hessian", eval_mode="hessian")
+    g_inf, cov_mean, indef = ghe_eval_influence_vectors(
+        pilot, eval_b, rho=1.0, delta=0.15, pilot_mode="hessian", eval_mode="hessian"
+    )
+    np.testing.assert_allclose(np.asarray(g_inf), np.asarray(res.g_hat), rtol=1e-7, atol=1e-8)
+    assert not bool(indef)
+    assert bool(jnp.all(jnp.linalg.eigvalsh(cov_mean) >= -1e-12))
