@@ -1,0 +1,29 @@
+[project]
+name = "minimal-embodiment"
+version = "0.1.0"
+description = "Differentiable robot morphology and control co-design in MuJoCo MJX"
+readme = "README.md"
+authors = [
+    { name = "Eric Cheng", email = "echeng0426@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "evosax>=0.3.2",
+    "flax>=0.12.12",
+    "jax>=0.4.35",
+    "matplotlib>=3.11.2",
+    "mediapy>=1.2.7",
+    "mujoco-mjx>=4.2.0",
+    "optax>=0.2.9",
+    "tensorboardx>=2.6.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.16,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.8",
+]

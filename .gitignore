@@ -1,0 +1,22 @@
+# Python & uv
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+dist/
+build/
+*.egg-info/
+
+# Experiment artifacts & local tooling
+outputs/
+*.mp4
+*.gif
+tb_logs/
+wandb/
+.agents/
+skills-lock.json
+
+# OS
+.DS_Store
