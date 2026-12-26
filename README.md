@@ -37,8 +37,12 @@ CSV summaries and 2×3 validation plots (Sweeps a–e + high-$N$ LQR curvature s
 `src/minimal_embodiment/stackelberg/` implements stochastic leader–follower Stackelberg PPO on `two_link` with misaligned returns ($R_L \neq R_F$), separated frozen critics `(V^F, V^L)`, discounted Loaded DiCE matrix-free HVP (outer $\gamma^t$ weight, $\lambda_H = 1.0$), strict total-trajectory budget parity $N = m + n$, Stage 4 diagnostics, and fresh-controller PPO retraining:
 
 ```bash
-uv run python scripts/run_stackelberg_two_link.py --outer-steps 10 --leader-batch-size 64 --damping-delta 15.0 --seed 0
+uv run python scripts/run_stackelberg_two_link.py --outer-steps 10 --leader-batch-size 64 --damping-delta 1.0 --scale-fisher-by-return --seeds 0 1 2
 ```
+
+## Track 2B: Upstream `StackelbergPPO` Benchmark Integration (`../StackelbergPPO`)
+
+The sibling `../StackelbergPPO` directory wraps `YanningDai/StackelbergPPO` (ICLR 2026, Python 3.9 + PyTorch 2.0.1 CUDA + MuJoCo 2.1.0) with Hydra-flagged GHE modes (`ghe_mode={vanilla,ghe_rho0,ghe_rho1,ghe_mid,ghe_cf,ghe_emp}`), unit-consistent discounted self-KL Fisher pilots, PyTorch discounted Loaded DiCE HVPs (`design_opt/utils/ghe.py`), optional Remark 1 misaligned leader costs (`leader_ctrl_cost`, `leader_body_cost`), and `morph_prior=true freeze_leader=true` fresh-controller retraining via `scripts/run_ghe_benchmark.py`.
 
 ## Differentiable MJX Testbed (`two_link`)
 
