@@ -76,6 +76,7 @@ class StackelbergConfig:
     leader_lr: float = 8e-2
     leader_init_std: float = 0.22
     damping_delta: float = 0.25
+    scale_fisher_by_return: bool = True  # Scale pilot Fisher as s * F_tilde + delta * I (s = max(mean(|R_F|), 1))
     rho_mid: float = 0.5
     rho_cf: float = 1.0
     lambda_h: float = 1.0  # Loaded DiCE causal decay (1.0 = strictly unbiased)
@@ -208,7 +209,13 @@ def _single_split_ghe_grad(
         return _batch_log_probs(follower_policy, th, eval_batch.obs, eval_batch.actions)
 
     def pilot_fisher_op(v: Any) -> Any:
-        return _pytree_add(fisher_mvp(pilot_lp_fn, follower_params, v), v, cfg.damping_delta)
+        s_scale = (
+            jnp.maximum(jnp.mean(jnp.abs(pilot.ret_f)), jnp.asarray(1.0, dtype=pilot.ret_f.dtype))
+            if cfg.scale_fisher_by_return
+            else jnp.asarray(1.0, dtype=pilot.ret_f.dtype)
+        )
+        scaled_fv = jax.tree_util.tree_map(lambda x: s_scale * x, fisher_mvp(pilot_lp_fn, follower_params, v))
+        return _pytree_add(scaled_fv, v, cfg.damping_delta)
 
     # 1. Pilot solve: (F_tilde + delta I) u = b_tilde (using frozen V^L)
     b_tilde = _discounted_actor_grad(
@@ -276,7 +283,7 @@ def _fold_influence_moments(
     baseline_l: float | jax.Array,
     env_cfg: TwoLinkStackelbergConfig,
     cfg: StackelbergConfig,
-) -> tuple[LeaderParams, LeaderParams, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[LeaderParams, LeaderParams, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Compute fold mean X0, mean X1, and sample moments (v01, v11) for out-of-fold empirical rho_hat.
 
     Uses exact dual solves (F_tilde + delta I) v_k = B_tilde_k^T for each of the 2p
@@ -293,7 +300,13 @@ def _fold_influence_moments(
         return _batch_log_probs(follower_policy, th, eval_batch.obs, eval_batch.actions)
 
     def pilot_fisher_op(v: Any) -> Any:
-        return _pytree_add(fisher_mvp(pilot_lp_fn, follower_params, v), v, cfg.damping_delta)
+        s_scale = (
+            jnp.maximum(jnp.mean(jnp.abs(pilot.ret_f)), jnp.asarray(1.0, dtype=pilot.ret_f.dtype))
+            if cfg.scale_fisher_by_return
+            else jnp.asarray(1.0, dtype=pilot.ret_f.dtype)
+        )
+        scaled_fv = jax.tree_util.tree_map(lambda x: s_scale * x, fisher_mvp(pilot_lp_fn, follower_params, v))
+        return _pytree_add(scaled_fv, v, cfg.damping_delta)
 
     # Pilot u
     b_tilde = _discounted_actor_grad(
@@ -388,7 +401,17 @@ def _fold_influence_moments(
 
     m0_lp = _leader_params_add(a_hat, b_hat_u)
     m1_lp = LeaderParams(mean=mean_x1[:p_dim], log_std=mean_x1[p_dim:])
-    return m0_lp, m1_lp, mean_x1, v01, v11, rel_res, indef_any, _leader_params_norm(a_hat)
+    return (
+        m0_lp,
+        m1_lp,
+        mean_x1,
+        v01,
+        v11,
+        rel_res,
+        indef_any,
+        _leader_params_norm(a_hat),
+        _leader_params_norm(b_hat_u),
+    )
 
 
 def compute_stackelberg_leader_gradient(
@@ -412,7 +435,13 @@ def compute_stackelberg_leader_gradient(
             return _batch_log_probs(follower_policy, th, batch.obs, batch.actions)
 
         def fisher_op(v: Any) -> Any:
-            return _pytree_add(fisher_mvp(full_lp_fn, follower_params, v), v, cfg.damping_delta)
+            s_scale = (
+                jnp.maximum(jnp.mean(jnp.abs(batch.ret_f)), jnp.asarray(1.0, dtype=batch.ret_f.dtype))
+                if cfg.scale_fisher_by_return
+                else jnp.asarray(1.0, dtype=batch.ret_f.dtype)
+            )
+            scaled_fv = jax.tree_util.tree_map(lambda x: s_scale * x, fisher_mvp(full_lp_fn, follower_params, v))
+            return _pytree_add(scaled_fv, v, cfg.damping_delta)
 
         a_hat, _, _ = _direct_leader_grad(leader_policy, leader_params, batch, baseline_l)
         b_hat = _discounted_actor_grad(
@@ -487,11 +516,11 @@ def compute_stackelberg_leader_gradient(
         half = n_total // 2
         fold1 = slice_rollout_batch(batch, 0, half)
         fold2 = slice_rollout_batch(batch, half, 2 * half)
-        m0_1, m1_1, vec1_1, v01_1, v11_1, rr1, ind1, dn1 = _fold_influence_moments(
+        m0_1, m1_1, vec1_1, v01_1, v11_1, rr1, ind1, dn1, an1 = _fold_influence_moments(
             fold1, fold2, leader_policy, leader_params, follower_policy, follower_params,
             baseline_l=baseline_l, env_cfg=env_cfg, cfg=cfg,
         )
-        m0_2, m1_2, vec1_2, v01_2, v11_2, rr2, ind2, dn2 = _fold_influence_moments(
+        m0_2, m1_2, vec1_2, v01_2, v11_2, rr2, ind2, dn2, an2 = _fold_influence_moments(
             fold2, fold1, leader_policy, leader_params, follower_policy, follower_params,
             baseline_l=baseline_l, env_cfg=env_cfg, cfg=cfg,
         )
@@ -513,18 +542,16 @@ def compute_stackelberg_leader_gradient(
         )
         corr1_norm = rho1 * _leader_params_norm(m1_1)
         corr2_norm = rho2 * _leader_params_norm(m1_2)
-        adapt1_norm = jnp.maximum(_leader_params_norm(m0_1) - dn1, 1e-6)
-        adapt2_norm = jnp.maximum(_leader_params_norm(m0_2) - dn2, 1e-6)
         return LeaderGradDiagnostics(
             grad_leader=grad_avg,
             rel_residual=0.5 * (rr1 + rr2),
             guardrail_triggered=trig1 | trig2,
-            adapt_to_direct_ratio=0.5 * (adapt1_norm / jnp.maximum(dn1, 1e-12) + adapt2_norm / jnp.maximum(dn2, 1e-12)),
-            corr_to_adapt_ratio=0.5 * (corr1_norm / adapt1_norm + corr2_norm / adapt2_norm),
+            adapt_to_direct_ratio=0.5 * (an1 / jnp.maximum(dn1, 1e-12) + an2 / jnp.maximum(dn2, 1e-12)),
+            corr_to_adapt_ratio=0.5 * (corr1_norm / jnp.maximum(an1, 1e-12) + corr2_norm / jnp.maximum(an2, 1e-12)),
             cg_indefinite=ind1 | ind2,
             rho_eff=0.5 * (rho1 + rho2),
             direct_norm=0.5 * (dn1 + dn2),
-            adapt_norm=0.5 * (adapt1_norm + adapt2_norm),
+            adapt_norm=0.5 * (an1 + an2),
             corr_norm=0.5 * (corr1_norm + corr2_norm),
         )
 
